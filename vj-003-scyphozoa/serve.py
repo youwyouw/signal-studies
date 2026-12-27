@@ -1,4 +1,4 @@
-import functools, http.server, os, webbrowser
+import errno, functools, http.server, os, sys, webbrowser
 
 here = os.path.dirname(os.path.abspath(__file__))
 
@@ -12,6 +12,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-print('http://localhost:8000   (Ctrl+C stops it)')
-webbrowser.open('http://localhost:8000')
-http.server.ThreadingHTTPServer(('127.0.0.1', 8000), functools.partial(Handler, directory=here)).serve_forever()
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    port = int(args[0]) if args else 8000
+    handler = functools.partial(Handler, directory=here)
+    try:
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+    except OSError as err:
+        detail = f'port {port} is already in use' if err.errno == errno.EADDRINUSE else str(err)
+        print(f'Could not bind 127.0.0.1:{port}: {detail}', file=sys.stderr)
+        return 1
+    url = f'http://localhost:{port}'
+    print(f'{url}   (Ctrl+C stops it)')
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

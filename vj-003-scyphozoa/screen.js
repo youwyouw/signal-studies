@@ -3,6 +3,59 @@
    and goes through the same steps: echo layers, focus, characters, grain, torn scan lines. */
 (function () {
   const TAU = Math.PI * 2, HEAD = '#version 300 es\nprecision highp float;precision highp int;precision highp sampler2D;precision highp sampler2DArray;\nconst float PI=3.14159265359,TAU=6.28318530718;\n';
+  // restrained dark-field scientific tints for Positive mode (Negative stays pure silver-gelatin monochrome)
+  const TINT = [
+    [.86, 1.04, 1.14], // 0 Aurelia: cool glacial cyan-silver
+    [1.14, .95, .84],  // 1 Corona: warm abyssal amber-sepia
+    [.93, 1.02, 1.08], // 2 Specimen: clinical silver-slate microscopy
+    [.80, 1.03, 1.18], // 3 Alarm: bioluminescent deep cobalt-cyan
+    [1.15, .92, .88],  // 4 Chrysaora: restrained copper-rose
+    [.87, 1.10, .98],  // 5 Phyllorhiza: marine celadon-jade
+  ];
+  function tintAt(out, a, b, m) {
+    const A = TINT[a] || TINT[0], B = TINT[b] || A, t = Math.max(0, Math.min(1, m || 0));
+    out[0] = A[0] + (B[0] - A[0]) * t;
+    out[1] = A[1] + (B[1] - A[1]) * t;
+    out[2] = A[2] + (B[2] - A[2]) * t;
+    return out;
+  }
+  const SPEC_BANDS = [[30, 140], [140, 600], [600, 2800], [2800, 10000]];
+  const SPEC_KEYS = ['sub', 'low', 'mid', 'air'];
+  function spectrum() {
+    const S = { sub: 0, low: 0, mid: 0, air: 0 };
+    let buf = null;
+    S.reset = () => { S.sub = S.low = S.mid = S.air = 0; return S; };
+    S.decay = dt => {
+      const k = Math.exp(-Math.max(0, dt || 0) / .18);
+      for (let i = 0; i < 4; i++) { const key = SPEC_KEYS[i]; S[key] *= k; if (S[key] < 1e-4) S[key] = 0; }
+      return S;
+    };
+    S.step = (bins, sr, fftSize, dt) => {
+      if (!bins || !bins.length || !sr || !fftSize) return S.decay(dt);
+      const len = bins.length, hz = sr / fftSize, d = Math.max(0, dt || 0);
+      for (let b = 0; b < 4; b++) {
+        const f0 = SPEC_BANDS[b][0], f1 = SPEC_BANDS[b][1], key = SPEC_KEYS[b];
+        const i0 = Math.max(1, Math.min(len - 1, Math.floor(f0 / hz)));
+        const i1 = Math.max(i0, Math.min(len - 1, Math.ceil(f1 / hz)));
+        let sum2 = 0;
+        for (let i = i0; i <= i1; i++) { const v = bins[i] / 255; sum2 += v * v; }
+        const raw = Math.sqrt(sum2 / (i1 - i0 + 1));
+        const tau = raw > S[key] ? .045 : .18;
+        S[key] += (raw - S[key]) * (1 - Math.exp(-d / tau));
+        if (S[key] < 1e-4) S[key] = 0;
+      }
+      return S;
+    };
+    S.sample = (analyser, sr, dt) => {
+      if (!analyser || !sr) return S.decay(dt);
+      const n = analyser.frequencyBinCount || (analyser.fftSize >> 1);
+      if (!n) return S.decay(dt);
+      if (!buf || buf.length !== n) buf = new Uint8Array(n);
+      analyser.getByteFrequencyData(buf);
+      return S.step(buf, sr, analyser.fftSize || n * 2, dt);
+    };
+    return S;
+  }
   const QUAD = HEAD + 'out vec2 v;void main(){v=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(v*2.-1.,0,1);}';
   const NOISE = `
   float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}
@@ -38,7 +91,7 @@
   /* 3 light */
   const RELIEF = `
   // what lies under the skin: the large forms of each jellyfish, as a mould
-  float hump(float x,float w){x/=w;return exp(-x*x);}
+  float hump(float x,float w){float t=x/w;return abs(t)<3.5?exp(-t*t):0.;}
   float shoe(vec2 p){float r=length(p),a=atan(p.y,-p.x);return hump(r-.115,.048)*smoothstep(2.9,1.9,abs(a));}
   float relief(vec2 q,int k){
     float u=length(q),a=atan(q.y,q.x),lip=.35*hump(u-.93,.045);
@@ -47,21 +100,34 @@
     if(k==2){float t=mod(a+PI/4.,PI/2.)-PI/4.;vec2 p=(vec2(cos(t),sin(t))*u-vec2(.27,0))/vec2(.075,.125);float x=mod(a,PI/2.)-PI/4.;return .95*exp(-pow(dot(p,p),1.6))+.55*hump(x*u,.022)*smoothstep(.02,.07,u)*smoothstep(.29,.22,u)+.24*pow(.5+.5*cos(a*8.),10.)*smoothstep(.34,.5,u)+lip;}
     if(k==3){float b=mod(a,TAU/19.)-TAU/38.;return .9*hump(u-.52,.026)*smoothstep(.150,.120,abs(b))+.75*hump(u-.80,.13)*pow(.5+.5*cos(a*38.),3.)-.35*hump(u-.64,.02);}
     if(k==4){return .85*pow(.5+.5*cos(a*16.),2.2)*smoothstep(.05,.24,u)*smoothstep(.74,.60,u)+.7*hump(u-.86+.055*abs(cos(a*16.)),.032)+.5*hump(u-.055,.03);}
-    float s=0.;for(int i=0;i<58;i++){float r=.10+.82*sqrt((float(i)+.5)/58.),t=float(i)*2.39996;vec2 e=q-vec2(cos(t),sin(t))*r;float w=mix(.026,.044,r)*(.7+.6*fract(float(i)*.618));s+=exp(-dot(e,e)/(w*w));}
+    float s=0.;for(int i=0;i<58;i++){float fi=float(i),r=.10+.82*sqrt((fi+.5)/58.),w=mix(.026,.044,r)*(.7+.6*fract(fi*.618));if(abs(u-r)>w*3.1)continue;float t=fi*2.39996;vec2 e=q-vec2(cos(t),sin(t))*r;float x2=dot(e,e)/(w*w);if(x2<9.)s+=exp(-x2);}
     return .95*s-.35*hump(u-.735,.02);
+  }
+  vec2 relief5Grad(vec2 q){
+    float u=length(q);vec2 g=vec2(0.);
+    for(int i=0;i<58;i++){
+      float fi=float(i),r=.10+.82*sqrt((fi+.5)/58.),w=mix(.026,.044,r)*(.7+.6*fract(fi*.618));
+      if(abs(u-r)>w*3.1)continue;
+      float t=fi*2.39996;vec2 e=q-vec2(cos(t),sin(t))*r;
+      float invW2=1./(w*w),x2=dot(e,e)*invW2;
+      if(x2<9.)g+=(-2.*invW2*exp(-x2))*e;
+    }
+    g*=.95;
+    float du=(u-.735)/.02;
+    if(abs(du)<3.5)g+=(.70*(du/.02)*exp(-du*du))*(q/max(u,1e-4));
+    return g;
   }`;
   const LIGHT = HEAD + NOISE + BIC + RELIEF + `
   in vec2 v;out vec4 o;
-  uniform sampler2D uMap,uFilm,uWave,uLamp;uniform vec2 uHalf,uRes;uniform float uNorm,uIso,uT,uDome,uRel,uRip,uTubes,uTubeW,uSoft,uPanel,uAmb,uRot,uHum,uSwell,uRim,uRimW,uTube0;uniform int uKind;
-  vec2 rest(vec2 p){vec4 s=bic(uMap,p);return s.gb/max(s.r,1e-3);}
-  float weight(vec2 p){vec4 s=bic(uMap,p);return s.r/uNorm+s.a;}
+  uniform sampler2D uMap,uFilm,uWave,uLamp;uniform vec2 uHalf,uRes,uHumSpec;uniform float uNorm,uIso,uT,uDome,uRel,uRip,uTubes,uTubeW,uSoft,uPanel,uAmb,uRot,uHum,uSwell,uRim,uRimW,uTube0;uniform int uKind;
+  vec2 restFast(vec2 p){vec4 s=texture(uMap,p);return s.gb/max(s.r,1e-3);}
   /* the room above the liquid, addressed by the slope of the surface */
   float room(vec2 q){
     float r=length(q),a=atan(q.y,q.x)-uRot,L=uAmb*(.05+.30*exp(-r*r*1.1));
     float n=max(uTubes,1.),i=floor(a/TAU*n+.5),e=a-i*TAU/n,d=abs(sin(e))*r+step(1.57,abs(e))*9.,w=uTubeW*(.65+.55*r),aa=fwidth(d)*1.2+.002;
     float lit=texture(uLamp,vec2((mod(i,n)+.5)/64.,.25)).r;
     L+=smoothstep(w+aa,w-aa,d)*smoothstep(uTube0,uTube0+.04,r)*smoothstep(1.55,1.25,r)*lit*step(.5,uTubes);
-    vec2 s=mat2(cos(uRot),sin(uRot),-sin(uRot),cos(uRot))*q;float ab=fwidth(s.x)+fwidth(s.y)+.004;
+    float cR=cos(uRot),sR=sin(uRot);vec2 s=mat2(cR,sR,-sR,cR)*q;float ab=fwidth(s.x)+fwidth(s.y)+.004;
     vec2 b=abs(s-vec2(.46,.10))-vec2(.17,.62);L+=uSoft*smoothstep(ab,-ab,max(b.x,b.y));
     vec2 g=s*7.;vec2 c=floor(g),f=fract(g)-.5;float on=texture(uLamp,vec2((mod(c.x+c.y*7.+70.,64.)+.5)/64.,.75)).r,rad=.34*on;float ad=fwidth(g.x)+fwidth(g.y)+.01;
     L+=uPanel*smoothstep(rad+ad,rad-ad,length(f))*step(length(c+.5),9.5)*step(.02,on);
@@ -70,63 +136,81 @@
     return L;
   }
   void main(){
-    vec2 p=(v*2.-1.)*uHalf,px=1./uRes;float w=weight(v),aw=max(fwidth(w)*.75,1e-4),A=smoothstep(uIso-aw,uIso+aw,w);
+    vec2 p=(v*2.-1.)*uHalf;vec4 mp=bic(uMap,v);float w=mp.r/uNorm+mp.a,aw=max(fwidth(w)*.75,1e-4),A=smoothstep(uIso-aw,uIso+aw,w);
     if(A<.002){o=vec4(0);return;}
-    vec4 mp=bic(uMap,v);float own=clamp(mp.r/uNorm/max(w,1e-3),0.,1.);vec2 U=mp.gb/max(mp.r,1e-3);float u=length(U);
-    vec2 e=vec2(.0065,0)/uHalf*.5*vec2(1.);vec2 ex=vec2(e.x,0.),ey=vec2(0.,.0065/uHalf.y*.5);float ds=.0065;
-    float h=bic(uFilm,v).r;vec2 gh=vec2(bic(uFilm,v+ex*2.).r-bic(uFilm,v-ex*2.).r,bic(uFilm,v+ey*2.).r-bic(uFilm,v-ey*2.).r)/(2.*ds);
+    float own=clamp(mp.r/uNorm/max(w,1e-3),0.,1.);vec2 U=mp.gb/max(mp.r,1e-3);float u=length(U);
+    vec2 e=vec2(.0065,0)/uHalf*.5;vec2 ex=vec2(e.x,0.),ey=vec2(0.,.0065/uHalf.y*.5);float ds=.0065;
+    float h=texture(uFilm,v).r;vec2 gh=vec2(bic(uFilm,v+ex*2.).r-bic(uFilm,v-ex*2.).r,bic(uFilm,v+ey*2.).r-bic(uFilm,v-ey*2.).r)/(2.*ds);
     float D=sqrt(max(4.*h,1e-5));vec2 gD=2.*gh/max(D,.02);
     vec2 gw=vec2(bic(uWave,v+ex).r-bic(uWave,v-ex).r,bic(uWave,v+ey).r-bic(uWave,v-ey).r)/ds;
     vec2 gr=vec2(0.);float amp=uRel*own*smoothstep(.0,.45,D);
-    if(amp>.001){gr=vec2(relief(rest(v+ex),uKind)-relief(rest(v-ex),uKind),relief(rest(v+ey),uKind)-relief(rest(v-ey),uKind))/ds;}
+    if(amp>.001){
+      vec2 rx1=restFast(v+ex),rx0=restFast(v-ex),ry1=restFast(v+ey),ry0=restFast(v-ey);
+      if(uKind==5){vec2 g5=relief5Grad(U);gr=vec2(dot(g5,rx1-rx0),dot(g5,ry1-ry0))/ds;}
+      else{gr=vec2(relief(rx1,uKind)-relief(rx0,uKind),relief(ry1,uKind)-relief(ry0,uKind))/ds;}
+    }
     // slow swell (Perlin) and the standing wave of the mains hum
-    float sw=.0;vec2 gs=vec2(0.);if(uSwell>.001){float n0=perlin(vec3(p*1.5,uT*.16)),n1=perlin(vec3((p+vec2(.03,0))*1.5,uT*.16)),n2=perlin(vec3((p+vec2(0,.03))*1.5,uT*.16));gs=vec2(n1-n0,n2-n0)/.03*uSwell;}
-    vec2 gc=vec2(0.);if(uHum>.001){float a=atan(U.y,U.x),k=34.;float J=cos(k*u-1.2)/sqrt(1.+k*u*.35),dJ=-sin(k*u-1.2)*k/sqrt(1.+k*u*.35),n=8.,c=1.+.55*cos(n*a),s=-.55*n*sin(n*a);vec2 R=U/max(u,1e-3),Tn=vec2(-R.y,R.x);gc=(R*dJ*c+Tn*J*s/max(u,.05))*uHum*own*smoothstep(1.,.85,u);}
+    vec2 gs=vec2(0.);if(uSwell>.001){float n0=perlin(vec3(p*1.5,uT*.16)),n1=perlin(vec3((p+vec2(.03,0))*1.5,uT*.16)),n2=perlin(vec3((p+vec2(0,.03))*1.5,uT*.16));gs=vec2(n1-n0,n2-n0)/.03*uSwell;}
+    vec2 gc=vec2(0.);if(uHum>.001){float a=atan(U.y,U.x),hm=clamp(uHumSpec.x,0.,1.),k=34.+hm*14.,ph=uHumSpec.y;float J=cos(k*u-1.2-ph)/sqrt(1.+k*u*.35),dJ=-sin(k*u-1.2-ph)*k/sqrt(1.+k*u*.35);float c=1.+.45*(1.-.45*hm)*cos(8.*a)+.32*hm*cos(16.*a),s=-.45*(1.-.45*hm)*8.*sin(8.*a)-.32*hm*16.*sin(16.*a);vec2 R=U/max(u,1e-3),Tn=vec2(-R.y,R.x);gc=(R*dJ*c+Tn*J*s/max(u,.05))*uHum*own*smoothstep(1.,.85,u);}
     vec2 q=-(gD*uDome+gr*amp*.052+gw*uRip+gs+gc);
     float L=room(q)+.10*exp(-pow((D-.16)/.10,2.));
     o=vec4(L*A,A,D*A,1.);
   }`;
 
   /* 4 paper. Same recipe as VJ-001: characters sit on a fixed grid, grain is new 24 times a second */
-  const PRINT = HEAD + NOISE + BIC + `
-  in vec2 v;out vec4 o;uniform sampler2D uL,uType;uniform sampler2DArray uEcho;uniform vec2 uRes;uniform float uNeg,uGrain,uAscii,uBlur,uFrame,uT,uCellW,uDark,uDots,uBig;uniform vec4 uLay[4];
+  const PRINT = HEAD + NOISE + `
+  in vec2 v;out vec4 o;uniform sampler2D uL,uType;uniform sampler2DArray uEcho;uniform vec2 uRes;uniform float uNeg,uGrain,uAscii,uBlur,uFrame,uT,uCellW,uDark,uDots,uBig;uniform vec3 uTint;uniform vec4 uLay[4];
   // another picture: x radius of the ring (below 0: none), y how much of the old one is left, z how soft it has become, w the ring itself
   uniform sampler2D uOld;uniform vec4 uTurn;uniform vec2 uHalf;uniform float uOldLay;
-  vec2 lum(vec2 p){return texture(uL,p).rg;}
-  vec2 soft(vec2 p,float r){vec2 s=vec2(0.);float n=0.;vec2 a=vec2(r)/uRes;for(int i=0;i<16;i++){float t=float(i)*2.39996,k=sqrt((float(i)+.5)/16.);s+=texture(uL,p+vec2(cos(t),sin(t))*k*a).rg;n+=1.;}return s/n;}
-  float raw(vec2 p){
+  vec2 lum(vec2 p){return textureLod(uL,p,0.).rg;}
+  vec2 soft(vec2 p,float r){vec2 s=vec2(0.);vec2 a=vec2(r)/uRes;for(int i=0;i<16;i++){float fi=float(i),t=fi*2.39996,k=sqrt((fi+.5)/16.);s+=textureLod(uL,p+vec2(cos(t),sin(t))*k*a,0.).rg;}return s*.0625;}
+  float echoSum(vec2 p){
+    float g=0.;
+    for(int i=0;i<4;i++){vec4 q=uLay[i];if(q.w<.004)continue;vec2 z=(p-.5)/q.y+.5;vec2 e=texture(uEcho,vec3(z,q.x)).rg;g+=e.r*q.w+e.g*q.w*.05;}
+    return g;
+  }
+  vec2 sampleMain(vec2 p,float lod,bool useSoft){
     vec2 pn=p,old=vec2(0.);float in1=1.,crest=0.;
     if(uTurn.x>=0.){
       // the ring bends what lies on both sides of it, as a wave does: the old picture is pushed ahead, the new one is drawn along
       vec2 q=(p*2.-1.)*uHalf;float r=length(q),e=r-uTurn.x,k=exp(-abs(e)*6.5)*min(uTurn.x*2.5,1.);vec2 d=q/max(r,1e-3)/uHalf*.5;in1=smoothstep(.030,-.030,e);
       vec2 po=p-d*k*.20;po=(po-.5)/(1.+.14*uTurn.z)+.5;pn=p+d*k*.075;
-      old=mix(texture(uOld,po).rg,texture(uEcho,vec3(po,uOldLay)).rg,uTurn.z)*uTurn.y;crest=uTurn.w*exp(-e*e/.00042);
+      old=mix(useSoft?textureLod(uOld,po,0.).rg:textureLod(uOld,po,lod).rg,texture(uEcho,vec3(po,uOldLay)).rg,uTurn.z)*uTurn.y;crest=uTurn.w*exp(-e*e/.00042);
     }
-    vec2 m=uBlur>.6?soft(pn,uBlur):lum(pn);m=max(mix(old,m,in1),vec2(crest));float g=0.;
-    for(int i=0;i<4;i++){vec4 q=uLay[i];if(q.w<.004)continue;vec2 z=(p-.5)/q.y+.5;vec2 e=texture(uEcho,vec3(z,q.x)).rg;g+=e.r*q.w+e.g*q.w*.05;}
-    float r=m.r+g*(1.-.72*m.g);
-    return r;
+    vec2 m=useSoft?(uBlur>.6?soft(pn,uBlur):lum(pn)):textureLod(uL,pn,lod).rg;
+    return max(mix(old,m,in1),vec2(crest));
   }
   void main(){
     vec2 P=gl_FragCoord.xy;float cw=uCellW,ch=cw*1.5;vec2 id=floor(P/vec2(cw,ch)),c0=(id+.5)*vec2(cw,ch);
     float n=h21(id+3.7);
     // where the characters are allowed to show: patches of Perlin noise that jump, not slide
     float zone=smoothstep(.02,.16,perlin(vec3(id*vec2(.045,.068),floor(uT*1.5)*.37)));
-    float big=step(.5,uBig)*step(.18,perlin(vec3(floor(id/6.)*.31,floor(uT*3.)*.71)));
-    if(big>.5){cw*=3.;ch*=3.;id=floor(P/vec2(cw,ch));c0=(id+.5)*vec2(cw,ch);n=h21(id+3.7);}
-    float x=raw(v),l=clamp((raw(c0/uRes)+raw((c0+vec2(cw*.4,0.))/uRes)+raw((c0-vec2(cw*.4,0.))/uRes))/3.,0.,1.);
+    float big=uBig*smoothstep(.12,.24,perlin(vec3(floor(id/6.)*.31,floor(uT*3.)*.71)));
+    if(big>.005){float sc=1.+2.*big;cw*=sc;ch*=sc;id=floor(P/vec2(cw,ch));c0=(id+.5)*vec2(cw,ch);n=h21(id+3.7);}
+    vec2 mv=sampleMain(v,0.,true);float gv=echoSum(v);
+    float x=mv.r+gv*(1.-.72*mv.g);
+    float lod=log2(max(max(cw*.75,uBlur*.5),1.));
+    vec2 cp=c0/uRes,mc=sampleMain(cp,lod,false);float gc=big>.05?mix(gv,echoSum(cp),big):gv;
+    float l=clamp(mc.r+gc*(1.-.72*mc.g),0.,1.);
     if(x>.818){float e=x-.818;x=.818+.223*e/(.223+e);}
     float gi=min(15.,floor(l*12.51+n*3.25));vec2 f=fract(P/vec2(cw,ch));f.y=1.-f.y;
     float gl=texelFetch(uType,ivec2(int(gi)*8+int(f.x*8.),int(f.y*12.)),0).r;
     float a=clamp(uAscii*(.45+.75*zone)*clamp((n-.21)*3.5+big*2.,0.,1.)*clamp(l*13.,0.,1.),0.,1.);
     float y=x+a*(gl*(.27+.91*l)*(.78+.22*n)+.12*l-x*.82);
-    if(uDots>.002){vec2 g=P/(cw*2.),k=floor(g);float L=clamp(raw((k+.5)*cw*2./uRes),0.,1.),d=length(fract(g)-.5);y=mix(y,smoothstep(.62*sqrt(L)+.08,.62*sqrt(L)-.08,d)*.92,uDots*zone);}
+    if(uDots>.002){vec2 g=P/(cw*2.),k=floor(g),dp=(k+.5)*cw*2./uRes;float dlod=log2(max(max(cw*1.5,uBlur*.5),1.));vec2 md=sampleMain(dp,dlod,false);float L=clamp(md.r+gv*(1.-.72*md.g),0.,1.),d=length(fract(g)-.5);y=mix(y,smoothstep(.62*sqrt(L)+.08,.62*sqrt(L)-.08,d)*.92,uDots*zone);}
     y=clamp(y,0.,1.);
     float paper=mix(.035+y*.93,.925-y*.90,uNeg);
     float t=h21(P+vec2(uFrame*17.13,uFrame*5.71))+h21(P.yx+vec2(uFrame*3.7,uFrame*11.9))-1.;
     paper+=t*uGrain*(.014+.090*min(1.,mix(y,1.-y,uNeg*.75)*2.4));
-    paper*=1.-uDark;
-    o=vec4(vec3(clamp(paper,0.,1.)),1.);
+    vec3 col=vec3(paper);
+    float pos=1.-step(.5,uNeg);
+    if(pos>.5){
+      float mid=smoothstep(.02,.30,y)*(1.-.48*smoothstep(.68,1.,y));
+      vec3 tinted=(col+(uTint-1.)*.015*(1.-y))*mix(vec3(1.),uTint,mid);
+      col=mix(col,tinted,pos);
+    }
+    col*=1.-uDark;
+    o=vec4(clamp(col,0.,1.),1.);
   }`;
   const KEEP = HEAD + `in vec2 v;out vec4 o;uniform sampler2D uL;void main(){vec2 d=1.5/vec2(textureSize(uL,0))*2.;vec2 s=vec2(0.);for(int i=-1;i<2;i++)for(int j=-1;j<2;j++)s+=texture(uL,v+vec2(i,j)*d).rg;o=vec4(s/9.,0,1);}`;
   /* the pulse glitch: whole bands are read from earlier frames, shifted, held or turned over */
@@ -141,19 +225,42 @@
   function start(canvas, opt) {
     opt = opt || {};
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance', preserveDrawingBuffer: !!opt.keep });
-    if (!gl) return null; let hf = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'); if (!hf) return null;
-    const fine = gl.getExtension('EXT_color_buffer_float') && gl.getExtension('OES_texture_float_linear');   // thickness and ripples are read as slopes, so they want full precision
-    const jobs = [];
-    const sh = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); return x; };
-    const prog = (v, f) => { const o = { p: gl.createProgram(), u: {} }, a = sh(gl.VERTEX_SHADER, v), b = sh(gl.FRAGMENT_SHADER, f); gl.attachShader(o.p, a); gl.attachShader(o.p, b); gl.linkProgram(o.p); jobs.push([o, a, b]); return o; };
-    const P = { splat: prog(SPLAT_V, SPLAT_F), mask: prog(QUAD, MASK), half: prog(QUAD, HALF), film: prog(QUAD, FILM), wave: prog(QUAD, WAVE), light: prog(QUAD, LIGHT), print: prog(QUAD, PRINT), keep: prog(QUAD, KEEP), tear: prog(QUAD, TEAR) }, body = Jelly.start(gl, opt);
-    for (const [o, a, b] of jobs) { if (!gl.getProgramParameter(o.p, gl.LINK_STATUS)) throw new Error([gl.getProgramInfoLog(o.p), gl.getShaderInfoLog(a), gl.getShaderInfoLog(b)].join('\n')); const n = gl.getProgramParameter(o.p, gl.ACTIVE_UNIFORMS); for (let i = 0; i < n; i++) { const k = gl.getActiveUniform(o.p, i); o.u[k.name.replace('[0]', '')] = { l: gl.getUniformLocation(o.p, k.name), t: k.type, n: k.size }; } }
-    const empty = gl.createVertexArray();
-    function tex(w, h, int, fmt, type, data, filt) { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, int, w, h, 0, fmt, type, data); for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, filt); for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE); return t; }
-    function target(w, h, kind) { const t = kind === 8 ? tex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.LINEAR) : kind === 32 && fine ? tex(w, h, gl.RGBA32F, gl.RGBA, gl.FLOAT, null, gl.LINEAR) : tex(w, h, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, null, gl.LINEAR), f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { t, f, w, h }; }
-    function stack(w, h, n, filt) { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, w, h, n); for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D_ARRAY, k, filt); for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D_ARRAY, k, gl.CLAMP_TO_EDGE); const f = []; for (let i = 0; i < n; i++) { const b = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, b); gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, i); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); f.push(b); } return { t, f, w, h, n, array: true }; }
+    if (!gl) return null;
+    if (!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) return null;
+
+    let fine = false, P = null, body = null, empty = null, parts = null, type = null, lamp = null;
+    let W = 0, H = 0, S = 1, half = [1, 1], T = null, row = null, rows = null, page = 0, pages = 0, echoAt = 0, echoT = 0, oldLay = 0;
+    let lost = false, metalWarm = false, lastLetters = null, lastW = 0, lastH = 0, lastR0 = .33, savedBody = null;
+    const NE = 32, NP = 6, COLD_FILM = [5, 7, 10, 14, 18, 26], WARM_FILM = [2, 3, 3, 3, 3, 2];
+    const lampD = new Uint8Array(128), dropsBuf = new Float32Array(96), layBuf = new Float32Array(16);
+    const zeroRing = [0, 0, 0, 0], resArr = [0, 0], hfArr = [0, 0], noTurn = [-1, 0, 0, 0], humSpecArr = [0, 0], tintArr = [1, 1, 1];
+    const uSplat = { uHalf: hfArr, uR: 0, uPx: 0 }, uMask = { uS: null, uNorm: 0, uIso: .36 }, uHalfU = { uS: null };
+    const uFilm = { uS: null, uM: null, uDx: 0 }, uWave = { uS: null, uM: null, uHalf: hfArr, uC: .42, uDamp: 1, uDrop: dropsBuf, uDrops: 0, uRing: zeroRing };
+    const uLight = { uMap: null, uFilm: null, uWave: null, uLamp: null, uHalf: hfArr, uRes: resArr, uHumSpec: humSpecArr, uNorm: 0, uIso: .36, uT: 0, uDome: 0, uRel: 0, uRip: 1, uTubes: 0, uTubeW: 0, uSoft: 0, uPanel: 0, uAmb: .95, uRot: 0, uHum: 0, uSwell: 0, uRim: 0, uRimW: 0, uTube0: .22, uKind: 0 };
+    const uKeep = { uL: null };
+    const uPrint = { uL: null, uType: null, uEcho: null, uRes: resArr, uNeg: 1, uGrain: 0, uAscii: 0, uBlur: 0, uFrame: 0, uT: 0, uCellW: 8, uDark: 0, uDots: 0, uBig: 0, uTint: tintArr, uLay: layBuf, uOld: null, uTurn: noTurn, uHalf: half, uOldLay: 0 };
+    const uTear = { uPage: null, uRow: null, uRes: resArr, uOn: 0, uRough: 0, uFrame: 0 };
+
+    function tex(w, h, int, fmt, type_, data, filt, mip) {
+      const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, int, w, h, 0, fmt, type_, data);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filt); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+      for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+      if (mip) gl.generateMipmap(gl.TEXTURE_2D);
+      return t;
+    }
+    function target(w, h, kind, mip) {
+      const t = kind === 8 ? tex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.LINEAR, mip) : kind === 32 && fine ? tex(w, h, gl.RGBA32F, gl.RGBA, gl.FLOAT, null, gl.LINEAR, mip) : tex(w, h, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, null, gl.LINEAR, mip);
+      const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      return { t, f, w, h };
+    }
+    function stack(w, h, n, filt) {
+      const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, w, h, n);
+      for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D_ARRAY, k, filt);
+      for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D_ARRAY, k, gl.CLAMP_TO_EDGE);
+      const f = []; for (let i = 0; i < n; i++) { const b = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, b); gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, i); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); f.push(b); }
+      return { t, f, w, h, n, array: true };
+    }
     const drop = o => { if (!o) return; gl.deleteTexture(o.t); [].concat(o.f).forEach(f => gl.deleteFramebuffer(f)); };
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     function use(p, set) {
       gl.useProgram(p.p); let unit = 0;
       for (const k in set) { const q = p.u[k]; if (!q) continue; const v = set[k];
@@ -163,18 +270,66 @@
     }
     function full(p, set, f, w, h) { gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.viewport(0, 0, w, h); gl.disable(gl.BLEND); gl.bindVertexArray(empty); use(p, set); gl.drawArrays(gl.TRIANGLES, 0, 3); }
     function vbuf(sizes, div) { const v = gl.createVertexArray(), b = gl.createBuffer(); gl.bindVertexArray(v); gl.bindBuffer(gl.ARRAY_BUFFER, b); const st = sizes.reduce((a, c) => a + c, 0) * 4; let o = 0; sizes.forEach((s, i) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, s, gl.FLOAT, false, st, o); if (div) gl.vertexAttribDivisor(i, 1); o += s * 4; }); const q = { v, b, n: 0, set(d, n) { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.DYNAMIC_DRAW); q.n = n; } }; return q; }
-    const parts = vbuf([4]);
 
-    const type = tex(128, 12, gl.R8, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(128 * 12), gl.NEAREST), lamp = tex(64, 2, gl.R8, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(128), gl.NEAREST);
-    let W = 0, H = 0, S = 1, half = [1, 1], T = null, row = null, rows = null, page = 0, pages = 0, echoAt = 0, echoT = 0;
-    const NE = 32, NP = 6;
+    function uploadLetters(img) {
+      if (!img || !type || lost || gl.isContextLost()) return;
+      gl.bindTexture(gl.TEXTURE_2D, type); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, img);
+    }
+
+    function init() {
+      if (gl.isContextLost()) return false;
+      const hf = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
+      if (!hf) return false;
+      fine = !!(gl.getExtension('EXT_color_buffer_float') && gl.getExtension('OES_texture_float_linear'));   // thickness and ripples are read as slopes, so they want full precision
+      const jobs = [];
+      const sh = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); return x; };
+      const prog = (v, f) => { const o = { p: gl.createProgram(), u: {} }, a = sh(gl.VERTEX_SHADER, v), b = sh(gl.FRAGMENT_SHADER, f); gl.attachShader(o.p, a); gl.attachShader(o.p, b); gl.linkProgram(o.p); jobs.push([o, a, b]); return o; };
+      P = { splat: prog(SPLAT_V, SPLAT_F), mask: prog(QUAD, MASK), half: prog(QUAD, HALF), film: prog(QUAD, FILM), wave: prog(QUAD, WAVE), light: prog(QUAD, LIGHT), print: prog(QUAD, PRINT), keep: prog(QUAD, KEEP), tear: prog(QUAD, TEAR) };
+      body = Jelly.start(gl, opt, savedBody);
+      for (const [o, a, b] of jobs) { if (!gl.getProgramParameter(o.p, gl.LINK_STATUS)) throw new Error([gl.getProgramInfoLog(o.p), gl.getShaderInfoLog(a), gl.getShaderInfoLog(b)].join('\n')); const n = gl.getProgramParameter(o.p, gl.ACTIVE_UNIFORMS); for (let i = 0; i < n; i++) { const k = gl.getActiveUniform(o.p, i); o.u[k.name.replace('[0]', '')] = { l: gl.getUniformLocation(o.p, k.name), t: k.type, n: k.size }; } }
+      empty = gl.createVertexArray();
+      parts = vbuf([4]);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      type = tex(128, 12, gl.R8, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(128 * 12), gl.NEAREST);
+      lamp = tex(64, 2, gl.R8, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(128), gl.NEAREST);
+      T = null; row = null; rows = null; W = 0; H = 0; page = 0; pages = 0; echoAt = 0; echoT = 0; oldLay = 0; metalWarm = false;
+      if (lastLetters) uploadLetters(lastLetters);
+      if (lastW > 0 && lastH > 0) resize(lastW, lastH, lastR0);
+      return true;
+    }
+
     function resize(w, h, r0) {
-      if (w === W && h === H) return; W = w; H = h; canvas.width = w; canvas.height = h; S = r0 * Math.min(w, h); half = [w / 2 / S, h / 2 / S]; body.resize(w, h);
+      lastW = w; lastH = h; lastR0 = r0;
+      if (lost || gl.isContextLost()) return;
+      if (w === W && h === H && T) return;
+      W = w; H = h; canvas.width = w; canvas.height = h; S = r0 * Math.min(w, h); half[0] = w / 2 / S; half[1] = h / 2 / S; resArr[0] = w; resArr[1] = h; body.resize(w, h);
       if (T) { Object.values(T).flat().forEach(drop); gl.deleteTexture(row); }
       const k = 460 / Math.min(w, h), mw = Math.round(w * k), mh = Math.round(h * k), lv = []; let a = mw >> 1, b = mh >> 1; for (let i = 0; i < 6; i++) { lv.push({ m: target(a, b), a: target(a, b, 32), b: target(a, b, 32), w: a, h: b }); a = Math.max(4, a >> 1); b = Math.max(4, b >> 1); }
-      const ek = Math.min(1, 300 / Math.min(w, h)); T = { map: target(mw, mh), mask: target(mw, mh, 8), lv: lv.map(l => l.m), fa: lv.map(l => l.a), fb: lv.map(l => l.b), w0: target(mw >> 1, mh >> 1, 32), w1: target(mw >> 1, mh >> 1, 32), light: target(w, h), old: target(w, h), echo: stack(Math.round(w * ek), Math.round(h * ek), NE, gl.LINEAR), page: stack(w, h, NP, gl.NEAREST) };
-      rows = new Float32Array((h + 1) * 4); row = tex(1, h + 1, gl.RGBA32F, gl.RGBA, gl.FLOAT, rows, gl.NEAREST); page = pages = 0;
+      const ek = Math.min(1, 300 / Math.min(w, h));
+      T = { map: target(mw, mh), mask: target(mw, mh, 8), lv: lv.map(l => l.m), fa: lv.map(l => l.a), fb: lv.map(l => l.b), w0: target(mw >> 1, mh >> 1, 32), w1: target(mw >> 1, mh >> 1, 32), light: target(w, h, 16, true), old: target(w, h, 16, true), echo: stack(Math.round(w * ek), Math.round(h * ek), NE, gl.LINEAR), page: stack(w, h, NP, gl.NEAREST) };
+      rows = new Float32Array((h + 1) * 4); row = tex(1, h + 1, gl.RGBA32F, gl.RGBA, gl.FLOAT, rows, gl.NEAREST); page = pages = 0; metalWarm = false;
     }
+
+    if (!init()) return null;
+
+    canvas.addEventListener('webglcontextlost', e => {
+      e.preventDefault();
+      lost = true;
+      metalWarm = false;
+      if (body) { savedBody = { seeds: body.seeds.slice(), lite: body.lite }; if (body.dispose) body.dispose(); }
+      if (opt.onLost) opt.onLost();
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      try {
+        lost = false;
+        if (!init()) { lost = true; return; }
+        if (opt.onRestore) opt.onRestore();
+      } catch (err) {
+        lost = true;
+        console.error('WebGL context restore failed', err);
+      }
+    });
 
     /* the pulse glitch, line by line as in VJ-001: bands of older frames, shifted, held, repeated in threes or inverted */
     function tear(step, strength, hard) {
@@ -191,37 +346,82 @@
       return true;
     }
 
-    const lampD = new Uint8Array(128);
     /* the metal, written into the same plate as the jellyfish */
     function metal(s) {
-      const z = s.size || 1, hf = [half[0] / z, half[1] / z], g = s.gel, N = g.N, d = metal.d || (metal.d = new Float32Array(N * 4)); for (let i = 0; i < N; i++) { d[i * 4] = g.x[i]; d[i * 4 + 1] = g.y[i]; d[i * 4 + 2] = g.qx[i]; d[i * 4 + 3] = g.qy[i]; } parts.set(d, N);
+      const z = s.size || 1, g = s.gel, N = g.N, d = metal.d && metal.d.length === N * 4 ? metal.d : (metal.d = new Float32Array(N * 4));
+      hfArr[0] = half[0] / z; hfArr[1] = half[1] / z;
+      for (let i = 0; i < N; i++) { d[i * 4] = g.x[i]; d[i * 4 + 1] = g.y[i]; d[i * 4 + 2] = g.qx[i]; d[i * 4 + 3] = g.qy[i]; } parts.set(d, N);
       const rs = g.gap * 3.5, norm = 3.5 * 3.5 * Math.PI / 4, m = T.map;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, m.f); gl.viewport(0, 0, m.w, m.h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); const mp = S * z * m.w / W;
-      use(P.splat, { uHalf: hf, uR: rs, uPx: mp }); gl.bindVertexArray(parts.v); gl.drawArrays(gl.POINTS, 0, N);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, m.f); gl.viewport(0, 0, m.w, m.h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+      uSplat.uR = rs; uSplat.uPx = S * z * m.w / W; use(P.splat, uSplat); gl.bindVertexArray(parts.v); gl.drawArrays(gl.POINTS, 0, N);
       gl.disable(gl.BLEND);
-      full(P.mask, { uS: m, uNorm: norm, uIso: .36 }, T.mask.f, T.mask.w, T.mask.h); T.lv.forEach((q, i) => full(P.half, { uS: i ? T.lv[i - 1] : T.mask }, q.f, q.w, q.h));
-      let up = null; for (let i = T.lv.length - 1; i >= 0; i--) { const q = T.lv[i], dx = 2 * hf[1] / q.h, n = [5, 7, 10, 14, 18, 26][i]; let a = T.fa[i], b = T.fb[i]; if (!up) { gl.bindFramebuffer(gl.FRAMEBUFFER, a.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); up = a; } for (let k = 0; k < n; k++) { full(P.film, { uS: k ? a : up, uM: q, uDx: dx }, b.f, b.w, b.h); const c = a; a = b; b = c; } T.fa[i] = a; T.fb[i] = b; up = a; }
-      const film = up, wm = T.lv[0], drops = new Float32Array(96), nd = Math.min(24, s.drops.length); for (let i = 0; i < nd; i++) drops.set(s.drops[i], i * 4);
-      const sub = s.dt > .02 ? 4 : 2; for (let i = 0; i < sub; i++) { full(P.wave, { uS: T.w0, uM: wm, uHalf: hf, uC: .42, uDamp: Math.exp(-1.0 / 60 / sub * 2), uDrop: drops, uDrops: i ? 0 : nd, uRing: i ? [0, 0, 0, 0] : s.ring }, T.w1.f, T.w1.w, T.w1.h); const c = T.w0; T.w0 = T.w1; T.w1 = c; }
-      for (let i = 0; i < 64; i++) { lampD[i] = Math.max(0, Math.min(255, s.lamps[i] * 255)); lampD[i + 64] = Math.max(0, Math.min(255, s.panel[i] * 255)); } gl.bindTexture(gl.TEXTURE_2D, lamp); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 2, gl.RED, gl.UNSIGNED_BYTE, lampD);
-      full(P.light, { uMap: m, uFilm: film, uWave: T.w0, uLamp: lamp, uHalf: hf, uRes: [W, H], uNorm: norm, uIso: .36, uT: s.t, uDome: s.dome, uRel: s.relief, uRip: 1, uTubes: s.tubes, uTubeW: s.tubeW, uSoft: s.softbox, uPanel: s.panelL, uAmb: s.amb === undefined ? .95 : s.amb, uRot: s.rot, uHum: s.hum, uSwell: s.swell, uRim: s.rim, uRimW: s.rimW, uTube0: .22, uKind: s.kind }, T.light.f, W, H);
+      uMask.uS = m; uMask.uNorm = norm; full(P.mask, uMask, T.mask.f, T.mask.w, T.mask.h);
+      for (let i = 0; i < T.lv.length; i++) { uHalfU.uS = i ? T.lv[i - 1] : T.mask; const q = T.lv[i]; full(P.half, uHalfU, q.f, q.w, q.h); }
+      const counts = metalWarm ? WARM_FILM : COLD_FILM;
+      let up = null;
+      for (let i = T.lv.length - 1; i >= 0; i--) {
+        const q = T.lv[i], dx = 2 * hfArr[1] / q.h, n = counts[i]; let a = T.fa[i], b = T.fb[i];
+        if (!up) { if (!metalWarm) { gl.bindFramebuffer(gl.FRAMEBUFFER, a.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); } up = a; }
+        uFilm.uM = q; uFilm.uDx = dx;
+        for (let k = 0; k < n; k++) { uFilm.uS = k ? a : up; full(P.film, uFilm, b.f, b.w, b.h); const c = a; a = b; b = c; }
+        T.fa[i] = a; T.fb[i] = b; up = a;
+      }
+      metalWarm = true;
+      const film = up, wm = T.lv[0], nd = Math.min(24, s.drops.length);
+      for (let i = 0; i < nd; i++) dropsBuf.set(s.drops[i], i * 4);
+      const sub = s.dt > .02 ? 4 : 2, damp = Math.exp(-1.0 / 60 / sub * 2);
+      uWave.uM = wm; uWave.uDamp = damp;
+      for (let i = 0; i < sub; i++) {
+        uWave.uS = T.w0; uWave.uDrops = i ? 0 : nd; uWave.uRing = i ? zeroRing : s.ring;
+        full(P.wave, uWave, T.w1.f, T.w1.w, T.w1.h); const c = T.w0; T.w0 = T.w1; T.w1 = c;
+      }
+      for (let i = 0; i < 64; i++) { lampD[i] = Math.max(0, Math.min(255, s.lamps[i] * 255)); lampD[i + 64] = Math.max(0, Math.min(255, s.panel[i] * 255)); }
+      gl.bindTexture(gl.TEXTURE_2D, lamp); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 64, 2, gl.RED, gl.UNSIGNED_BYTE, lampD);
+      uLight.uMap = m; uLight.uFilm = film; uLight.uWave = T.w0; uLight.uLamp = lamp; uLight.uNorm = norm; uLight.uT = s.t; uLight.uDome = s.dome; uLight.uRel = s.relief;
+      uLight.uTubes = s.tubes; uLight.uTubeW = s.tubeW; uLight.uSoft = s.softbox; uLight.uPanel = s.panelL; uLight.uAmb = s.amb === undefined ? .95 : s.amb; uLight.uRot = s.rot;
+      if (s.humSpec) { humSpecArr[0] = s.humSpec[0]; humSpecArr[1] = s.humSpec[1]; } else { humSpecArr[0] = 0; humSpecArr[1] = 0; }
+      uLight.uHum = s.hum; uLight.uSwell = s.swell; uLight.uRim = s.rim; uLight.uRimW = s.rimW; uLight.uKind = s.kind;
+      full(P.light, uLight, T.light.f, W, H);
     }
 
     // keep the plate that is on screen now: it leaves while the next one arrives
-    let oldLay = 0;
-    function turn() { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, T.light.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, T.old.f); gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST); echoAt = (echoAt + 1) % NE; echoT = 0; full(P.keep, { uL: T.light }, T.echo.f[echoAt], T.echo.w, T.echo.h); oldLay = echoAt; }
-    function draw(s) {
-      if (s.metal) metal(s.metal); else body.light(s.body, T.light);
-      // keep a small copy: earlier moments come back as larger, softer layers
-      echoT += s.dt; if (echoT > 1 / 16) { echoT %= 1 / 16; echoAt = (echoAt + 1) % NE; full(P.keep, { uL: T.light }, T.echo.f[echoAt], T.echo.w, T.echo.h); }
-      const lay = new Float32Array(16); s.layers.forEach((q, i) => { if (i < 4) lay.set([(echoAt - Math.min(NE - 1, Math.round(q[0] * 16)) + NE * 2) % NE, q[1], 0, q[2]], i * 4); });
-      page = (page + 1) % NP; pages++;
-      full(P.print, { uL: T.light, uType: type, uEcho: T.echo, uRes: [W, H], uNeg: s.neg, uGrain: s.grain, uAscii: s.ascii, uBlur: s.blur * H / 1080, uFrame: Math.floor(s.t * 24) % 997, uT: s.t, uCellW: W >= 1500 ? 10 : W >= 1000 ? 8 : 6, uDark: s.dark, uDots: s.dots, uBig: s.big, uLay: lay, uOld: T.old, uTurn: s.turn || [-1, 0, 0, 0], uHalf: half, uOldLay: oldLay }, T.page.f[page], W, H);
-      if (!s.metal) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); body.ink(s.body); gl.disable(gl.BLEND); }
-      const on = tear(s.step, s.tear, s.hard); rows[3] = page; gl.bindTexture(gl.TEXTURE_2D, row); if (on) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, H + 1, gl.RGBA, gl.FLOAT, rows); else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.FLOAT, rows.subarray(0, 4));
-      full(P.tear, { uPage: T.page, uRow: row, uRes: [W, H], uOn: on ? 1 : 0, uRough: s.rough, uFrame: Math.floor(s.t * 24) % 997 }, null, W, H);
+    function turn() {
+      if (lost || gl.isContextLost() || !T) return;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, T.light.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, T.old.f);
+      gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, T.old.t); gl.generateMipmap(gl.TEXTURE_2D);
+      echoAt = (echoAt + 1) % NE; echoT = 0; uKeep.uL = T.light; full(P.keep, uKeep, T.echo.f[echoAt], T.echo.w, T.echo.h); oldLay = echoAt;
     }
-    return { gl, body, draw, turn, resize, letters(img) { gl.bindTexture(gl.TEXTURE_2D, type); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, gl.RED, gl.UNSIGNED_BYTE, img); }, get half() { return half; }, get S() { return S; }, get W() { return W; }, get H() { return H; } };
+    function draw(s) {
+      if (lost || gl.isContextLost() || !T) return;
+      if (s.metal) metal(s.metal); else { metalWarm = false; body.light(s.body, T.light); }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, T.light.t); gl.generateMipmap(gl.TEXTURE_2D);
+      // keep a small copy: earlier moments come back as larger, softer layers
+      echoT += s.dt; if (echoT > 1 / 16) { echoT %= 1 / 16; echoAt = (echoAt + 1) % NE; uKeep.uL = T.light; full(P.keep, uKeep, T.echo.f[echoAt], T.echo.w, T.echo.h); }
+      layBuf.fill(0);
+      for (let i = 0; i < s.layers.length && i < 4; i++) { const q = s.layers[i]; layBuf[i * 4] = (echoAt - Math.min(NE - 1, Math.round(q[0] * 16)) + NE * 2) % NE; layBuf[i * 4 + 1] = q[1]; layBuf[i * 4 + 2] = 0; layBuf[i * 4 + 3] = q[2]; }
+      page = (page + 1) % NP; pages++;
+      const frame24 = Math.floor(s.t * 24) % 997;
+      uPrint.uL = T.light; uPrint.uType = type; uPrint.uEcho = T.echo; uPrint.uNeg = s.neg; uPrint.uGrain = s.grain; uPrint.uAscii = s.ascii; uPrint.uBlur = s.blur * H / 1080;
+      uPrint.uFrame = frame24; uPrint.uT = s.t; uPrint.uCellW = W >= 1500 ? 10 : W >= 1000 ? 8 : 6; uPrint.uDark = s.dark; uPrint.uDots = s.dots; uPrint.uBig = s.big;
+      if (s.tint) { tintArr[0] = s.tint[0]; tintArr[1] = s.tint[1]; tintArr[2] = s.tint[2]; } else { tintArr[0] = tintArr[1] = tintArr[2] = 1; }
+      uPrint.uOld = T.old; uPrint.uTurn = s.turn || noTurn; uPrint.uOldLay = oldLay;
+      full(P.print, uPrint, T.page.f[page], W, H);
+      if (!s.metal) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); body.ink(s.body); gl.disable(gl.BLEND); }
+      const on = tear(s.step, s.tear, s.hard); rows[3] = page; gl.bindTexture(gl.TEXTURE_2D, row);
+      if (on) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, H + 1, gl.RGBA, gl.FLOAT, rows); else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.FLOAT, rows.subarray(0, 4));
+      uTear.uPage = T.page; uTear.uRow = row; uTear.uOn = on ? 1 : 0; uTear.uRough = s.rough; uTear.uFrame = frame24;
+      full(P.tear, uTear, null, W, H);
+    }
+    return {
+      gl, get body() { return body; }, get lost() { return lost; }, draw, turn, resize,
+      letters(img) { lastLetters = img; uploadLetters(img); },
+      get half() { return half; }, get S() { return S; }, get W() { return W; }, get H() { return H; }
+    };
   }
-  window.Stage = { start };
+  const api = { start, TINT, tintAt, spectrum };
+  if (typeof window !== 'undefined') window.Stage = api;
+  if (typeof module !== 'undefined') module.exports = api;
 })();

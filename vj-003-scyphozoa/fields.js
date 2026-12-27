@@ -6,6 +6,14 @@
    Every call takes a seed, so each individual is different. */
 (function () {
   const TAU = Math.PI * 2, EXT = 1.06;
+  const IN_WORKER = typeof WorkerGlobalScope !== 'undefined' && typeof self !== 'undefined' && self instanceof WorkerGlobalScope;
+  const SCRIPT_URL = typeof document !== 'undefined' && document.currentScript ? document.currentScript.src : '';
+  function makeCanvas(S) {
+    if (IN_WORKER || (typeof document === 'undefined' && typeof OffscreenCanvas !== 'undefined')) {
+      return new OffscreenCanvas(S, S);
+    }
+    const c = document.createElement('canvas'); c.width = c.height = S; return c;
+  }
   function rng(seed) {
     let a = (seed * 2654435761) >>> 0;
     return function () {
@@ -22,7 +30,7 @@
   const angd = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
 
   function board(S) {
-    const c = document.createElement('canvas'); c.width = c.height = S;
+    const c = makeCanvas(S);
     const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, S, S);
     x.globalCompositeOperation = 'lighter'; x.lineCap = 'round'; x.lineJoin = 'round';
     x.translate(S / 2, S / 2);
@@ -79,12 +87,17 @@
     return { branches, nodes };
   }
   const CANALS = curve([[0, 14], [.32, 20], [.42, 34], [.5, 50], [.56, 62], [.62, 72], [.68, 86], [.74, 97], [.8, 123], [.85, 137], [.9, 161], [.94, 192], [1, 200]]);
-  const nets = {};
-  function aureliaNet(seed) { return nets[seed] || (nets[seed] = network(rng(seed), CANALS, .30, 1.6)); }
+  const nets = new Map(), MAX_NETS = 4;
+  function aureliaNet(seed) {
+    if (nets.has(seed)) { const v = nets.get(seed); nets.delete(seed); nets.set(seed, v); return v; }
+    const v = network(rng(seed), CANALS, .30, 1.6); nets.set(seed, v);
+    while (nets.size > MAX_NETS) nets.delete(nets.keys().next().value);
+    return v;
+  }
 
   /* union of all canals as one shape: outer strokes minus inner strokes leaves the double wall */
   function bands(b, net, width, wall, ringU, ringW) {
-    const S = b.c.width, m = document.createElement('canvas'); m.width = m.height = S; const x = m.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, S, S); x.translate(S / 2, S / 2); x.lineCap = x.lineJoin = 'round';
+    const S = b.c.width, m = makeCanvas(S); const x = m.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, S, S); x.translate(S / 2, S / 2); x.lineCap = x.lineJoin = 'round';
     const go = (shrink, c) => {
       x.strokeStyle = c;
       net.branches.forEach(br => { const p = br.pts; for (let i = 0; i < p.length - 1; i += 4) { const e = Math.min(p.length - 1, i + 5), u = p[i][0]; if (u < .315) break; const w = width(p[i][2], u, br) * (1 + .16 * Math.sin(u * 83 + br.seed * 11) + .10 * Math.sin(u * 171 + br.seed * 5)) - shrink; if (w <= .2) continue; x.lineWidth = w * b.k; x.beginPath(); for (let q = i; q <= e; q++) { const P = b.P(p[q][0], p[q][1]); q === i ? x.moveTo(P[0], P[1]) : x.lineTo(P[0], P[1]); } x.stroke(); } });
@@ -271,11 +284,94 @@
     return out;
   }
 
-  window.Fields = { traced, EXT, SEG, rng, net: aureliaNet, draw: [halo, flesh, darkfield, luminous, chrysaora, phyllorhiza] };
+  const draw = [halo, flesh, darkfield, luminous, chrysaora, phyllorhiza];
+
+  // OffscreenCanvas worker baking with clean main-thread fallback
+  let worker = null, workerDead = false, reqId = 0;
+  const pending = new Map();
+  function canOffscreenWorker() {
+    return !IN_WORKER && !workerDead && !!SCRIPT_URL &&
+      typeof Worker === 'function' &&
+      typeof OffscreenCanvas === 'function' &&
+      typeof OffscreenCanvas.prototype.getContext === 'function' &&
+      typeof OffscreenCanvas.prototype.transferToImageBitmap === 'function';
+  }
+  function fallbackBake(kind, size, seed, resolve, reject) {
+    setTimeout(() => {
+      try {
+        const fn = draw[kind];
+        if (!fn) throw new Error('Unknown species ' + kind);
+        resolve(fn(size, seed));
+      } catch (err) { reject(err); }
+    }, 0);
+  }
+  function failWorker() {
+    workerDead = true;
+    if (worker) { try { worker.terminate(); } catch (e) { } worker = null; }
+    for (const [id, job] of pending) {
+      pending.delete(id);
+      fallbackBake(job.kind, job.size, job.seed, job.resolve, job.reject);
+    }
+  }
+  function ensureWorker() {
+    if (worker) return worker;
+    if (!canOffscreenWorker()) return null;
+    try {
+      const w = new Worker(SCRIPT_URL);
+      w.onmessage = e => {
+        const m = e.data; if (!m) return;
+        const job = pending.get(m.id);
+        if (!job) { if (m.bitmap && m.bitmap.close) m.bitmap.close(); return; }
+        pending.delete(m.id);
+        if (m.error || !m.bitmap) {
+          failWorker();
+          fallbackBake(job.kind, job.size, job.seed, job.resolve, job.reject);
+        } else job.resolve(m.bitmap);
+      };
+      w.onerror = () => failWorker();
+      worker = w;
+      return w;
+    } catch (e) { workerDead = true; return null; }
+  }
+  function bakeAsync(kind, size, seed) {
+    return new Promise((resolve, reject) => {
+      const w = ensureWorker();
+      if (w) {
+        const id = ++reqId;
+        pending.set(id, { kind, size, seed, resolve, reject });
+        try { w.postMessage({ id, kind, size, seed }); return; }
+        catch (e) { pending.delete(id); failWorker(); }
+      }
+      fallbackBake(kind, size, seed, resolve, reject);
+    });
+  }
+  function evict(seed) {
+    if (seed === undefined) nets.clear(); else nets.delete(seed);
+    if (worker && !workerDead) { try { worker.postMessage({ evict: seed === undefined ? null : seed }); } catch (e) { } }
+  }
+
+  if (IN_WORKER) {
+    self.onmessage = e => {
+      const m = e.data; if (!m) return;
+      if ('evict' in m) { if (m.evict === null) nets.clear(); else nets.delete(m.evict); return; }
+      try {
+        const fn = draw[m.kind]; if (!fn) throw new Error('Unknown species ' + m.kind);
+        const c = fn(m.size, m.seed), bitmap = c.transferToImageBitmap();
+        self.postMessage({ id: m.id, bitmap }, [bitmap]);
+      } catch (err) {
+        self.postMessage({ id: m.id, error: err && err.message ? err.message : String(err) });
+      }
+    };
+  }
+
+  const api = { traced, EXT, SEG, rng, net: aureliaNet, evict, bakeAsync, draw };
+  if (typeof window !== 'undefined') window.Fields = api;
+  if (typeof module !== 'undefined') module.exports = api;
 })();
 
 /* continuous tissue under the drawn lines; written once into a texture */
 (function () {
+  if (typeof window === 'undefined') return;
   const NOISE = `
   float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}
   float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
@@ -286,7 +382,7 @@
   in vec2 v;out vec4 o;uniform sampler2D uC;uniform int uKind;uniform float uSeed;
   void main(){
     vec2 p=(v*2.-1.)*EXT;float u=length(p),th=atan(p.y,p.x);vec2 d=p/max(u,1e-4);
-    vec3 c=texture(uC,v).rgb;float inside=1.-smoothstep(.9985,1.0012,u);
+    vec3 c=texture(uC,vec2(v.x,1.-v.y)).rgb;float inside=1.-smoothstep(.9985,1.0012,u);
     float fine=vn(d*74.+u*2.3+uSeed),fib=vn(d*31.+u*1.6-uSeed),mist=fbm(p*4.2+uSeed),y=0.;
     if(uKind==0){
       y=.016+.075*exp(-pow(u/.34,2.))*(.4+1.1*mist)+.075*smoothstep(.80,1.,u)*(.5+.6*fib)+.10*exp(-pow((u-.37)/.085,2.))*(.2+1.1*fib);

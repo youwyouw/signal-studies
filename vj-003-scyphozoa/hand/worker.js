@@ -4,7 +4,8 @@
    vision_bundle.js, vision_wasm_internal.* and the networks in model.wasm: MediaPipe Tasks Vision 0.10.21,
    Copyright The MediaPipe Authors, Apache License 2.0. */
 self.exports = {}; importScripts('vision_bundle.js');
-let finder = null, clock = 0;
+let finder = null, clock = 0, packed = null;
+function dispose() { if (finder) { try { finder.close(); } catch (e) { } finder = null; } }
 
 // the two networks travel as data sections of model.wasm; MediaPipe wants them as one uncompressed archive
 function crc(b) { let t = crc.t; if (!t) { t = crc.t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } } let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = t[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
@@ -21,20 +22,33 @@ function pack(files) {
 }
 
 async function open(gpu) {
-  const r = await fetch('model.wasm'); if (!r.ok) throw new Error('model ' + r.status);
-  const m = await WebAssembly.compile(await r.arrayBuffer()), model = pack(['hand_detector.tflite', 'hand_landmarks_detector.tflite'].map(n => [n, new Uint8Array(WebAssembly.Module.customSections(m, n)[0])]));
+  dispose();
+  if (!packed) {
+    const r = await fetch('model.wasm'); if (!r.ok) throw new Error('model ' + r.status);
+    const m = await WebAssembly.compile(await r.arrayBuffer());
+    packed = pack(['hand_detector.tflite', 'hand_landmarks_detector.tflite'].map(n => [n, new Uint8Array(WebAssembly.Module.customSections(m, n)[0])]));
+  }
   const at = n => new URL(n, self.location.href).href, files = { wasmLoaderPath: at('vision_wasm_internal.js'), wasmBinaryPath: at('vision_wasm_internal.wasm') };
-  const make = delegate => self.exports.HandLandmarker.createFromOptions(files, { baseOptions: { modelAssetBuffer: model.slice(), delegate }, numHands: 2, runningMode: 'VIDEO', minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5 });
-  if (gpu) { try { finder = await make('GPU'); return 'GPU'; } catch (e) { finder = null; } }
+  const make = delegate => self.exports.HandLandmarker.createFromOptions(files, { baseOptions: { modelAssetBuffer: packed.slice(), delegate }, numHands: 2, runningMode: 'VIDEO', minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5 });
+  if (gpu) { try { finder = await make('GPU'); return 'GPU'; } catch (e) { dispose(); } }
   finder = await make('CPU'); return 'CPU';
 }
 
 self.onmessage = async e => {
   const d = e.data;
-  if (d.open) { try { self.postMessage({ ready: await open(d.gpu) }); } catch (x) { self.postMessage({ fail: String(x && x.message || x) }); } return; }
+  if (d.open) { try { self.postMessage({ ready: await open(d.gpu) }); } catch (x) { dispose(); self.postMessage({ fail: String(x && x.message || x) }); } return; }
   if (d.frame) {
-    const t0 = performance.now(); let hands = [];
-    try { clock = Math.max(clock + 1, Math.round(d.t)); const r = finder.detectForVideo(d.frame, clock); hands = r.landmarks.map((l, i) => ({ side: r.handedness[i][0].categoryName, p: l.flatMap(q => [q.x, q.y, q.z]), w: r.worldLandmarks[i].flatMap(q => [q.x, q.y, q.z]) })); } catch (x) { self.postMessage({ fail: String(x && x.message || x) }); }
-    d.frame.close(); self.postMessage({ hands, ms: performance.now() - t0, t: d.t });
+    if (!finder) { d.frame.close(); self.postMessage({ fail: 'hand tracker not ready' }); return; }
+    const t0 = performance.now();
+    try {
+      clock = Math.max(clock + 1, Math.round(d.t));
+      const r = finder.detectForVideo(d.frame, clock);
+      const hands = r.landmarks.map((l, i) => ({ side: r.handedness[i][0].categoryName, p: l.flatMap(q => [q.x, q.y, q.z]), w: r.worldLandmarks[i].flatMap(q => [q.x, q.y, q.z]) }));
+      self.postMessage({ hands, ms: performance.now() - t0, t: d.t });
+    } catch (x) {
+      self.postMessage({ fail: String(x && x.message || x) });
+    } finally {
+      d.frame.close();
+    }
   }
 };

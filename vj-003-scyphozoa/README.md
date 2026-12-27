@@ -14,6 +14,7 @@ A browser instrument for bare hands and a webcam. Pinch for intensity, turn the 
 - **Start** opens the instrument directly. Without a camera, the sliders cover the same controls.
 - **Auto** walks through the pictures while no hand is in view.
 - **Line in** and **Load track** replace the built-in score. The picture then follows the attacks in your audio.
+- On a touchscreen, tap the canvas to contract, drag with one finger to tilt, pinch with two fingers for intensity, and hold two fingers to sink.
 
 Hand tracking runs on the device. No camera frame leaves the browser.
 
@@ -27,6 +28,7 @@ Hand tracking runs on the device. No camera frame leaves the browser.
 | Fist | Hold to sink the music |
 | Open hand | Surface on the next half bar |
 | Two hands apart | Lengthen the echo |
+| Two hands tilted | Sweep filter cutoff, body twist and lamp rotation |
 | Two fists, open both | Change to another picture on the beat |
 
 ## Keys
@@ -34,7 +36,7 @@ Hand tracking runs on the device. No camera frame leaves the browser.
 | Key | Action |
 | --- | --- |
 | 1 – 6 | Aurelia / Corona / Specimen / Alarm / Chrysaora / Phyllorhiza |
-| Q / W / E / R / T / Y / U | Film / rays / rings / spiral / matrix / trace / metal |
+| Q / W / E / R / T / Y / U / O | Film / rays / rings / spiral / matrix / trace / metal / polar |
 | X | Shuffle |
 | D | Hold to sink |
 | I | Negative or positive |
